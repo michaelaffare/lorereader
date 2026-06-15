@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import mammoth from 'mammoth'
 import { ReaderParagraphs } from './components/ReaderParagraphs'
 import { SetupGuideModal } from './components/SetupGuideModal'
 import type {
@@ -30,6 +31,7 @@ import { checkLocalTtsHealth, requestLocalTtsAudio } from './tts/localTts'
 import { createId } from './utils/id'
 
 const SPEED_PRESETS = [0.5, 1.0, 1.5, 2.0]
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 
 const acceptedFiles = '.txt,.pdf,.docx,.epub,.md,.markdown,.html,.htm,text/plain,application/pdf'
 
@@ -208,8 +210,10 @@ function App() {
   const highlightMissKeyRef = useRef<string | null>(null)
   const chunkRetryRef = useRef(0)
   const engineResetAttemptsRef = useRef(0)
+  const fallbackStateRef = useRef({ localToBrowser: false, browserToLocal: false })
   const voicesRef = useRef<SpeechSynthesisVoice[]>([])
   const [originalDocumentUrl, setOriginalDocumentUrl] = useState<string | null>(null)
+  const [originalDocxHtml, setOriginalDocxHtml] = useState<string | null>(null)
 
   function pushPlaybackDebug(message: string) {
     const timestamp = new Date().toLocaleTimeString()
@@ -421,8 +425,38 @@ function App() {
   useEffect(() => {
     if (!selectedSourceFile) {
       setOriginalDocumentUrl(null)
+      setOriginalDocxHtml(null)
       return
     }
+
+    const sourceName = selectedSourceFile.fileName.toLowerCase()
+    const isDocxSource = selectedSourceFile.mimeType === DOCX_MIME || sourceName.endsWith('.docx')
+
+    if (isDocxSource) {
+      setOriginalDocumentUrl(null)
+      let isCancelled = false
+
+      void (async () => {
+        try {
+          const docxBuffer = await selectedSourceFile.data.arrayBuffer()
+          const rendered = await mammoth.convertToHtml({ arrayBuffer: docxBuffer })
+          if (!isCancelled) {
+            setOriginalDocxHtml(rendered.value)
+          }
+        } catch {
+          if (!isCancelled) {
+            setOriginalDocxHtml(null)
+            pushPlaybackDebug('DOCX original preview rendering failed. Interactive mode remains available.')
+          }
+        }
+      })()
+
+      return () => {
+        isCancelled = true
+      }
+    }
+
+    setOriginalDocxHtml(null)
 
     const url = URL.createObjectURL(selectedSourceFile.data)
     setOriginalDocumentUrl(url)
@@ -506,6 +540,7 @@ function App() {
     }
 
     engineResetAttemptsRef.current = 0
+    fallbackStateRef.current = { localToBrowser: false, browserToLocal: false }
 
     if (playbackStartTimeoutRef.current !== null) {
       window.clearTimeout(playbackStartTimeoutRef.current)
@@ -544,14 +579,59 @@ function App() {
     }
   }
 
+  function fallbackFromLocalToBrowser(index: number, token: number, offset: number, reason: string): boolean {
+    if (token !== playTokenRef.current) {
+      return false
+    }
+    if (fallbackStateRef.current.localToBrowser) {
+      return false
+    }
+    if (!('speechSynthesis' in window)) {
+      return false
+    }
+
+    fallbackStateRef.current.localToBrowser = true
+    setStatusMessage('Local TTS failed. Falling back to Browser TTS from current position.')
+    pushPlaybackDebug(`Fallback local->browser at paragraph ${index + 1}, char ${offset}. Reason: ${reason}`)
+    void (async () => {
+      voicesRef.current = await loadSpeechVoices()
+      if (token !== playTokenRef.current) {
+        return
+      }
+      playBrowserFrom(index, token, offset)
+    })()
+    return true
+  }
+
+  function fallbackFromBrowserToLocal(index: number, token: number, offset: number, reason: string): boolean {
+    if (token !== playTokenRef.current) {
+      return false
+    }
+    if (fallbackStateRef.current.browserToLocal) {
+      return false
+    }
+    if (!settings || !selectedDocument) {
+      return false
+    }
+
+    fallbackStateRef.current.browserToLocal = true
+    setStatusMessage('Browser TTS failed. Falling back to Local TTS from current position.')
+    pushPlaybackDebug(`Fallback browser->local at paragraph ${index + 1}, char ${offset}. Reason: ${reason}`)
+    void playLocalFrom(index, token, offset)
+    return true
+  }
+
   function playBrowserFrom(index: number, token: number, startOffset = 0) {
     if (!selectedDocument || !settings) {
       return
     }
 
     if (!('speechSynthesis' in window)) {
+      if (fallbackFromBrowserToLocal(index, token, startOffset, 'speech_synthesis_unavailable')) {
+        return
+      }
       setStatusMessage('Browser TTS is not available in this browser.')
-      pushPlaybackDebug('Browser TTS unavailable in this browser.')
+      pushPlaybackDebug('Browser TTS unavailable in this browser; no local fallback available.')
       stopPlayback()
       return
     }
@@ -623,7 +703,11 @@ function App() {
         currentOffsetRef.current = restartOffset
 
         if (engineResetAttemptsRef.current >= 2) {
-          pushPlaybackDebug('Browser TTS reset limit reached for this start. Skipping this chunk.')
+          pushPlaybackDebug('Browser TTS reset limit reached for this start.')
+          if (fallbackFromBrowserToLocal(index, token, restartOffset, 'browser_reset_limit')) {
+            return true
+          }
+          pushPlaybackDebug('No local fallback available. Skipping this chunk.')
           return false
         }
 
@@ -659,6 +743,7 @@ function App() {
       }
 
       const utterance = new SpeechSynthesisUtterance(chunk.text)
+      let chunkStarted = false
       utterance.rate = chunkRetryRef.current > 0 ? 1 : settings.tts.speed
       utterance.pitch = chunkRetryRef.current > 0 ? 1 : settings.tts.pitch
       utterance.volume = settings.tts.volume
@@ -685,9 +770,43 @@ function App() {
       }
 
       utterance.onerror = (event) => {
+        if (playbackStartTimeoutRef.current !== null) {
+          window.clearTimeout(playbackStartTimeoutRef.current)
+          playbackStartTimeoutRef.current = null
+        }
+
         if (event.error === 'interrupted' || event.error === 'canceled') {
+          if (!chunkStarted && chunkRetryRef.current < 2) {
+            chunkRetryRef.current += 1
+            pushPlaybackDebug(
+              `Browser TTS ${event.error} during startup on paragraph ${index + 1}, chunk ${chunkIndex + 1}. Retrying startup (${chunkRetryRef.current}/2).`,
+            )
+            window.setTimeout(() => {
+              if (token !== playTokenRef.current) {
+                return
+              }
+              speakChunk(chunkIndex)
+            }, 120)
+            return
+          }
+
+          if (!chunkStarted) {
+            pushPlaybackDebug(
+              `Browser TTS ${event.error} before speech start on paragraph ${index + 1}, chunk ${chunkIndex + 1}.`,
+            )
+            const chunkOffset = startOffset + chunk.start
+            if (fallbackFromBrowserToLocal(index, token, chunkOffset, `browser_startup_${event.error}`)) {
+              return
+            }
+            if (restartChunkAfterEngineReset()) {
+              return
+            }
+            speakChunk(chunkIndex + 1)
+            return
+          }
+
           pushPlaybackDebug(
-            `Browser TTS ${event.error} on paragraph ${index + 1}, chunk ${chunkIndex + 1}; continuing.`,
+            `Browser TTS ${event.error} mid-chunk on paragraph ${index + 1}, chunk ${chunkIndex + 1}; continuing.`,
           )
           speakChunk(chunkIndex + 1)
           return
@@ -704,6 +823,10 @@ function App() {
 
         chunkRetryRef.current = 0
         pushPlaybackDebug(`Browser TTS error on paragraph ${index + 1}, chunk ${chunkIndex + 1}.`)
+        const chunkOffset = startOffset + chunk.start
+        if (fallbackFromBrowserToLocal(index, token, chunkOffset, `browser_error_${event.error}`)) {
+          return
+        }
         if (restartChunkAfterEngineReset()) {
           return
         }
@@ -712,6 +835,8 @@ function App() {
       }
 
       utterance.onstart = () => {
+        chunkStarted = true
+        chunkRetryRef.current = 0
         engineResetAttemptsRef.current = 0
         if (playbackStartTimeoutRef.current !== null) {
           window.clearTimeout(playbackStartTimeoutRef.current)
@@ -741,8 +866,16 @@ function App() {
         })
       }
 
-      window.speechSynthesis.resume()
-      window.speechSynthesis.speak(utterance)
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume()
+      }
+
+      window.setTimeout(() => {
+        if (token !== playTokenRef.current) {
+          return
+        }
+        window.speechSynthesis.speak(utterance)
+      }, 0)
 
       playbackStartTimeoutRef.current = window.setTimeout(() => {
         if (token !== playTokenRef.current) {
@@ -763,6 +896,10 @@ function App() {
         playbackRetryRef.current = 0
         chunkRetryRef.current = 0
         pushPlaybackDebug('Speech engine failed to start this chunk after retry.')
+        const chunkOffset = startOffset + chunk.start
+        if (fallbackFromBrowserToLocal(index, token, chunkOffset, 'browser_start_timeout')) {
+          return
+        }
         if (restartChunkAfterEngineReset()) {
           return
         }
@@ -844,14 +981,21 @@ function App() {
           URL.revokeObjectURL(url)
           currentAudioUrlRef.current = null
         }
+        if (fallbackFromLocalToBrowser(index, token, currentOffsetRef.current, 'local_audio_error')) {
+          return
+        }
         setStatusMessage('Local TTS playback failed. You can continue with browser TTS.')
         stopPlayback()
       }
       await audio.play()
       setStatusMessage(`Reading paragraph ${index + 1}.`)
-    } catch {
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : 'local_request_failed'
+      if (fallbackFromLocalToBrowser(index, token, startOffset, reason)) {
+        return
+      }
       setStatusMessage('Local TTS is not running. You can continue with browser TTS or follow the local setup guide.')
-      pushPlaybackDebug('Local TTS request/playback failed.')
+      pushPlaybackDebug(`Local TTS request/playback failed: ${reason}`)
       stopPlayback()
     }
   }
@@ -870,19 +1014,20 @@ function App() {
     playbackRetryRef.current = 0
     chunkRetryRef.current = 0
     engineResetAttemptsRef.current = 0
+    fallbackStateRef.current = { localToBrowser: false, browserToLocal: false }
     setIsPlaying(true)
     setIsPaused(false)
     setCurrentWordRange(null)
-
-    if ('speechSynthesis' in window) {
-      primeSpeechSynthesis()
-      window.speechSynthesis.cancel()
-    }
 
     if (settings.tts.mode === 'local') {
       pushPlaybackDebug(`Starting Local TTS from paragraph ${fromIndex + 1}, offset ${fromOffset}.`)
       void playLocalFrom(fromIndex, token, fromOffset)
       return
+    }
+
+    if ('speechSynthesis' in window) {
+      primeSpeechSynthesis()
+      window.speechSynthesis.cancel()
     }
     pushPlaybackDebug(`Starting Browser TTS from paragraph ${fromIndex + 1}, offset ${fromOffset}.`)
     void (async () => {
@@ -1404,6 +1549,7 @@ function App() {
   const blockCount = selectedDocument?.blocks.length ?? 0
   const currentBlock = selectedDocument?.blocks[currentParagraphIndex] ?? null
   const sourceMimeType = selectedSourceFile?.mimeType || selectedDocument?.mimeType || ''
+  const isDocxSource = sourceMimeType === DOCX_MIME || selectedDocument?.sourceType === 'docx'
   const playbackProgressPercent = blockCount > 0 ? ((currentParagraphIndex + 1) / blockCount) * 100 : 0
   const wordsInDocument = selectedDocument?.blocks.reduce((acc, block) => acc + block.text.split(/\s+/).length, 0) ?? 0
   const wordsPerMinute = Math.max(120, Math.round(180 * (settings?.tts.speed ?? 1)))
@@ -1411,7 +1557,8 @@ function App() {
   const canEmbedOriginal =
     sourceMimeType.startsWith('text/') ||
     sourceMimeType === 'application/pdf' ||
-    sourceMimeType === 'application/json'
+    sourceMimeType === 'application/json' ||
+    isDocxSource
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-amber-50 via-orange-50 to-white text-slate-900">
@@ -1618,7 +1765,19 @@ function App() {
                     </object>
                   ) : null}
 
-                  {originalDocumentUrl && canEmbedOriginal && sourceMimeType !== 'application/pdf' ? (
+                  {isDocxSource && originalDocxHtml ? (
+                    <iframe
+                      ref={originalFrameRef}
+                      srcDoc={originalDocxHtml}
+                      title="Original DOCX document"
+                      onLoad={() => {
+                        highlightInOriginalFrame()
+                      }}
+                      className="h-[66vh] w-full rounded-lg border border-slate-200"
+                    />
+                  ) : null}
+
+                  {originalDocumentUrl && canEmbedOriginal && sourceMimeType !== 'application/pdf' && !isDocxSource ? (
                     <iframe
                       ref={originalFrameRef}
                       src={originalDocumentUrl}
@@ -1630,10 +1789,17 @@ function App() {
                     />
                   ) : null}
 
-                  {!originalDocumentUrl || !canEmbedOriginal ? (
+                  {!isDocxSource && (!originalDocumentUrl || !canEmbedOriginal) ? (
                     <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
                       Original-format preview is unavailable for this file type in-browser. Use Interactive
                       Reading for click-to-word TTS and synced highlighting.
+                    </div>
+                  ) : null}
+
+                  {isDocxSource && !originalDocxHtml ? (
+                    <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+                      DOCX preview is still loading or could not be rendered in this browser. Use Interactive
+                      Reading while preview initializes.
                     </div>
                   ) : null}
 
